@@ -84,6 +84,8 @@ Après vérification ou arrêt des calculs sur le worker, utiliser **Confirmer l
 
 Ce réglage par worker a été préféré à une libération automatique après un court délai : un délai fixe bloquerait inutilement une place sur un serveur qui s’arrête immédiatement, et libérerait à tort une place sur un serveur qui continue de générer jusqu’à la sortie maximale. Les ruptures réseau, délais dépassés et redémarrages restent incertains quel que soit ce réglage, car le service n’a alors pas lui-même fermé la connexion de façon contrôlée.
 
+**Workers Anthropic (API hébergée).** Une génération qui continuerait chez Anthropic ne consomme aucune capacité locale : une tentative interrompue (annulation, rupture réseau, délai dépassé, redémarrage) n’y devient jamais incertaine. Sa place est libérée aussitôt, sans **Confirmer l’arrêt**, et sa consommation reste estimée à la sortie maximale, sauf annulation sur un worker à arrêt fiable. Au démarrage, les anciennes tentatives incertaines de ces workers sont abandonnées automatiquement.
+
 Un arrêt propre conserve pour reprise les jobs asynchrones réessayables et annule les chats déconnectés. Après crash, les jobs en attente reprennent ; les tentatives actives deviennent incertaines et leur consommation est estimée une seule fois. Trois tentatives maximum, délai d’attente initial conservé.
 
 ## Installation Linux et sauvegarde

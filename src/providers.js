@@ -524,6 +524,9 @@ const anthropic = {
   }),
   prepare: anthropicRequest,
   path: '/messages',
+  // Hosted API: a generation that may still run remotely consumes none of our capacity,
+  // so an interrupted attempt never needs to keep holding a worker slot.
+  hosted: true,
   response: anthropicResponse,
   stream: anthropicStream,
   async probe(worker, get) {

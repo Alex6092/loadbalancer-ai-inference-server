@@ -537,11 +537,11 @@ for (const errorEvent of [false, true])
     assert.equal(job.status, 'failed');
     assert.equal(job.usage.estimated, true);
     assert.equal(worker.requests.length, 1);
-    assert.equal(f.scheduler.occupied(id), 1);
+    assert.equal(f.scheduler.occupied(id), 0);
     assert.doesNotMatch(response.body, /secret upstream/);
   });
 
-test('Anthropic : annulation ferme la connexion et conserve une tentative incertaine par défaut', async (t) => {
+test('Anthropic : annulation ferme la connexion et libère la place sans confirmation', async (t) => {
   const f = await fixture(t);
   const worker = await nativeWorker(t, { hang: true });
   const id = addNative(f, worker);
@@ -550,10 +550,47 @@ test('Anthropic : annulation ferme la connexion et conserve une tentative incert
   await f.inject(`/v1/jobs/${created.id}/cancel`, {});
   await until(() => f.scheduler.running.size === 0 && worker.closed === 1);
   assert.equal(f.service.get(created.id).status, 'cancelled');
-  assert.equal(f.scheduler.occupied(id), 1);
+  assert.equal(f.scheduler.occupied(id), 0);
   assert.equal(
     f.db.prepare('SELECT status FROM attempts WHERE job_id=?').get(created.id).status,
-    'uncertain',
+    'cancelled',
+  );
+  const usage = f.db.prepare('SELECT * FROM usage WHERE job_id=?').get(created.id);
+  assert.equal(usage.estimated, 1);
+});
+
+test('Anthropic : délai dépassé et redémarrage ne bloquent jamais le worker', async (t) => {
+  const f = await fixture(t, { attemptTimeoutMs: 150, maxAttempts: 1 });
+  const worker = await nativeWorker(t, { hang: true });
+  const id = addNative(f, worker);
+  const timedOut = (await f.inject('/v1/jobs', f.request)).json();
+  await until(() => f.service.get(timedOut.id).status === 'failed');
+  assert.equal(f.db.prepare('SELECT status FROM attempts WHERE job_id=?').get(timedOut.id).status, 'failed');
+  assert.equal(f.scheduler.occupied(id), 0);
+  const legacy = f.service.submit(f.auth(), f.request, 'async').job;
+  const running = f.service.submit(f.auth(), f.request, 'async').job;
+  for (const [j, status] of [
+    [legacy, 'uncertain'],
+    [running, 'running'],
+  ])
+    f.db
+      .prepare(
+        'INSERT INTO attempts(id,job_id,worker_id,status,started_at,deadline,hold_until) VALUES (?,?,?,?,?,?,?)',
+      )
+      .run(`${j.id}-a`, j.id, id, status, Date.now(), Date.now() + 60000, Date.now() - 1);
+  await f.scheduler.stop();
+  f.scheduler.recover();
+  const statuses = f.db
+    .prepare('SELECT job_id, status FROM attempts WHERE job_id IN (?, ?)')
+    .all(legacy.id, running.id);
+  assert.deepEqual(Object.fromEntries(statuses.map((a) => [a.job_id, a.status])), {
+    [legacy.id]: 'abandoned',
+    [running.id]: 'failed',
+  });
+  assert.equal(f.scheduler.occupied(id), 0);
+  assert.equal(
+    f.scheduler.usable({ ...f.db.prepare('SELECT * FROM workers WHERE id=?').get(id), status: 'available' }),
+    true,
   );
 });
 
@@ -569,7 +606,7 @@ test('Anthropic : arrêt fiable explicite, délai dépassé et bilan manquant', 
   assert.equal(f.scheduler.occupied(id), 0);
   created = (await f.inject('/v1/jobs', f.request)).json();
   await until(() => f.service.get(created.id).status === 'failed');
-  assert.equal(f.scheduler.occupied(id), 1);
+  assert.equal(f.scheduler.occupied(id), 0);
   const good = await nativeWorker(t, { response: answer({ usage: undefined }) });
   addNative(f, good);
   for (const stream of [false, true]) {
@@ -637,7 +674,8 @@ test('Administration Anthropic : secrets masqués, valeurs conservées et verrou
     headers,
     payload: { ...oldClient, provider: 'openai' },
   });
-  assert.equal(update.statusCode, 409);
+  // A cancelled Anthropic attempt no longer holds the worker, so the connection may change.
+  assert.equal(update.statusCode, 200, update.body);
   for (const extra of [
     { provider: 'unknown' },
     { anthropic_version: 'bad\r\nheader' },

@@ -142,13 +142,34 @@ export class Scheduler {
     this.db
       .transaction(() => {
         // A lost HTTP connection cannot prove that a remote generation has stopped.
-        const active = this.db.prepare("SELECT * FROM attempts WHERE status = 'running'").all();
-        for (const attempt of active) {
+        // A hosted API spends none of our capacity, so its attempts never hold a slot.
+        const hosted = new Set(
+          this.db
+            .prepare('SELECT * FROM workers')
+            .all()
+            .filter((w) => {
+              try {
+                return providerFor(w).hosted;
+              } catch {
+                return false;
+              }
+            })
+            .map((w) => w.id),
+        );
+        for (const id of hosted)
           this.db
             .prepare(
-              "UPDATE attempts SET status = 'uncertain', hold_until = ?, finished_at = ?, error = 'service_restarted' WHERE id = ?",
+              "UPDATE attempts SET status = 'abandoned', hold_until = NULL WHERE worker_id = ? AND status = 'uncertain'",
             )
-            .run(attempt.deadline, now, attempt.id);
+            .run(id);
+        const active = this.db.prepare("SELECT * FROM attempts WHERE status = 'running'").all();
+        for (const attempt of active) {
+          const held = !hosted.has(attempt.worker_id);
+          this.db
+            .prepare(
+              "UPDATE attempts SET status = ?, hold_until = ?, finished_at = ?, error = 'service_restarted' WHERE id = ?",
+            )
+            .run(held ? 'uncertain' : 'failed', held ? attempt.deadline : null, now, attempt.id);
           const job = this.service.get(attempt.job_id);
           this.service.quotas.record(
             job,
@@ -389,6 +410,7 @@ export class Scheduler {
     let result;
     let failure;
     let uncertain = false;
+    let unknown = false;
     let released = false;
     let retryable = true;
     let response;
@@ -442,7 +464,9 @@ export class Scheduler {
         run.cancelled &&
         controller.signal.reason?.message === CANCELLED &&
         Boolean(worker.stops_on_disconnect);
-      uncertain = sent && !released && (controller.signal.aborted || !response || response.ok);
+      unknown = sent && !released && (controller.signal.aborted || !response || response.ok);
+      // On a hosted API the outcome stays unknown for billing, but the slot is not held.
+      uncertain = unknown && !providerFor(worker).hosted;
       if (!sent) retryable = false;
       if (sent && !run.cancelled && ![400, 422].includes(response?.status))
         this.db
@@ -459,7 +483,7 @@ export class Scheduler {
       usage ||= run.usage;
       usage ||= {
         prompt_tokens: !sent || (response && !response.ok) ? 0 : job.estimated_input,
-        completion_tokens: uncertain ? job.estimated_output : released ? stoppedOutput : 0,
+        completion_tokens: unknown ? job.estimated_output : released ? stoppedOutput : 0,
         estimated: true,
       };
       this.db
@@ -470,7 +494,13 @@ export class Scheduler {
               'UPDATE attempts SET status = ?, finished_at = ?, hold_until = ?, error = ? WHERE id = ?',
             )
             .run(
-              uncertain ? 'uncertain' : released ? 'cancelled' : failure ? 'failed' : 'succeeded',
+              uncertain
+                ? 'uncertain'
+                : released || (unknown && run.cancelled)
+                  ? 'cancelled'
+                  : failure
+                    ? 'failed'
+                    : 'succeeded',
               Date.now(),
               uncertain ? deadline : null,
               failure ? json(failure) : null,
