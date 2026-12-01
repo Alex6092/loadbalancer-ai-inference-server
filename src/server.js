@@ -256,7 +256,9 @@ export async function createServer(overrides = {}) {
         reply.raw.once('close', () => {
           if (!completed) {
             cleanup();
-            service.cancel(service.get(job.id));
+            // A response closing after shutdown closed the database must not crash the process:
+            // the job is then recovered as an interrupted chat at the next start.
+            if (db.open) service.cancel(service.get(job.id));
             completed = true;
             resolveWait();
           }
@@ -298,7 +300,13 @@ export async function createServer(overrides = {}) {
   });
   app.addHook('preClose', async () => {
     clearInterval(cleanupTimer);
+    // Wait for the destroyed responses to emit 'close' so their handlers (chat cancellation)
+    // still find the database open; bounded so that shutdown cannot hang.
+    const closed = [...app.liveResponses]
+      .filter((response) => !response.closed)
+      .map((response) => new Promise((resolve) => response.once('close', resolve)));
     for (const response of app.liveResponses) response.destroy();
+    await Promise.race([Promise.all(closed), new Promise((resolve) => setTimeout(resolve, 5000).unref())]);
     await scheduler.stop();
     await callbacks.stop();
   });

@@ -443,3 +443,55 @@ test('Vision, contenu malformé, saturation de file et authentification admin in
   });
   assert.equal(invalid.statusCode, 401);
 });
+
+test('Arrêt du service : les chats ouverts sont annulés avant la fermeture de la base, sans plantage', async (t) => {
+  const f = await fixture(t, { chatWaitMs: 60000 });
+  const crashes = [];
+  const onCrash = (error) => crashes.push(error);
+  process.on('uncaughtException', onCrash);
+  t.after(() => process.off('uncaughtException', onCrash));
+  await f.app.listen({ host: '127.0.0.1', port: 0 });
+  const { port } = f.app.server.address();
+  // No worker: the chats stay queued, so the scheduler has nothing to wait for at shutdown.
+  const open = (stream) =>
+    new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: '/v1/chat/completions',
+          method: 'POST',
+          headers: { ...f.headers, 'content-type': 'application/json' },
+        },
+        (response) => {
+          response.on('error', () => {});
+          response.once('data', () => resolve(request));
+        },
+      );
+      request.on('error', () => {});
+      request.end(json({ ...f.request, stream }));
+      if (!stream) setTimeout(() => resolve(request), 100);
+      request.once('error', reject);
+    });
+  await open(true);
+  await open(false);
+  await until(() => f.db.prepare("SELECT COUNT(*) n FROM jobs WHERE status='queued'").get().n === 2);
+  await f.app.close();
+  await pause(100);
+  assert.deepEqual(
+    crashes.map((e) => e.message),
+    [],
+  );
+  const db = openDatabase(f.config.database);
+  try {
+    assert.deepEqual(
+      db
+        .prepare('SELECT status FROM jobs')
+        .all()
+        .map((j) => j.status),
+      ['cancelled', 'cancelled'],
+    );
+  } finally {
+    db.close();
+  }
+});
