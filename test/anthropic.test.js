@@ -6,6 +6,7 @@ import { fixture, addWorker, mockWorker, until, adminLogin } from './helpers.js'
 import { encrypt, json } from '../src/security.js';
 import { providerFor } from '../src/providers.js';
 import { openDatabase } from '../src/db.js';
+import { failureCause } from '../src/scheduler.js';
 
 const usage = {
   input_tokens: 5,
@@ -607,6 +608,9 @@ test('Anthropic : arrêt fiable explicite, délai dépassé et bilan manquant', 
   created = (await f.inject('/v1/jobs', f.request)).json();
   await until(() => f.service.get(created.id).status === 'failed');
   assert.equal(f.scheduler.occupied(id), 0);
+  // A single timeout no longer excludes a hosted worker: take the hanging one out explicitly.
+  assert.equal(f.db.prepare('SELECT status FROM workers WHERE id=?').get(id).status, 'available');
+  f.db.prepare('UPDATE workers SET enabled=0 WHERE id=?').run(id);
   const good = await nativeWorker(t, { response: answer({ usage: undefined }) });
   addNative(f, good);
   for (const stream of [false, true]) {
@@ -911,5 +915,57 @@ test('Échantillonnage : versions Anthropic et modèles récents sans modifier l
   assert.equal(
     providerFor({ provider: 'openai' }).prepare({ ...request, model: 'claude-haiku-5-5' }).temperature,
     0.2,
+  );
+});
+
+test('Anthropic : un échec isolé laisse le worker disponible et journalise sa cause sans adresse', async (t) => {
+  const f = await fixture(t, { maxAttempts: 1 });
+  const closed = http.createServer();
+  await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
+  const port = closed.address().port;
+  await new Promise((resolve) => closed.close(resolve));
+  const id = addNative(f, { url: `http://127.0.0.1:${port}/v1` });
+  f.db.prepare("UPDATE workers SET status='available' WHERE id=?").run(id);
+  const logs = [];
+  f.scheduler.log = { ...f.scheduler.log, warn: (data, msg) => logs.push({ data, msg }) };
+  for (let n = 1; n <= 3; n++) {
+    const created = (await f.inject('/v1/jobs', f.request)).json();
+    await until(() => f.service.get(created.id).status === 'failed');
+    await until(() => f.scheduler.running.size === 0);
+    const worker = f.db.prepare('SELECT status, failures FROM workers WHERE id=?').get(id);
+    assert.equal(worker.failures, n);
+    assert.equal(worker.status, n < 3 ? 'available' : 'unavailable');
+  }
+  assert.equal(f.scheduler.occupied(id), 0);
+  assert.equal(logs.length, 3);
+  assert.equal(logs[0].data.worker, id);
+  assert.ok(
+    logs[0].data.cause.chain.some((e) => e.code === 'ECONNREFUSED'),
+    json(logs[0].data),
+  );
+  assert.doesNotMatch(json(logs), new RegExp(`127\.0\.0\.1|${port}|native-secret`));
+});
+
+test('Cause d’échec : messages internes conservés, messages bas niveau écartés', () => {
+  const signal = AbortSignal.abort(new Error('attempt_timeout'));
+  const low = new TypeError('fetch failed', {
+    cause: Object.assign(new Error('Connect Timeout Error (attempted address: secret.host:443)'), {
+      name: 'ConnectTimeoutError',
+      code: 'UND_ERR_CONNECT_TIMEOUT',
+    }),
+  });
+  assert.deepEqual(failureCause(low, signal), {
+    chain: [{ name: 'TypeError' }, { name: 'ConnectTimeoutError', code: 'UND_ERR_CONNECT_TIMEOUT' }],
+    aborted: 'attempt_timeout',
+  });
+  assert.deepEqual(
+    failureCause(new Error('Flux interrompu avant message_stop.'), new AbortController().signal),
+    {
+      chain: [{ name: 'Error', message: 'Flux interrompu avant message_stop.' }],
+    },
+  );
+  assert.doesNotMatch(
+    json(failureCause(new SyntaxError('Unexpected token s in {"secret"'), signal)),
+    /secret/,
   );
 });

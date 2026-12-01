@@ -6,6 +6,23 @@ import { providerFor, compatibilityError } from './providers.js';
 const waitError = (code, message) => ({ code, message });
 // Abort reason used only when the service itself closes the worker connection.
 const CANCELLED = 'cancelled';
+// Consecutive generation failures before a hosted API worker is excluded until its next check.
+const HOSTED_FAILURE_THRESHOLD = 3;
+
+// Diagnostic summary of a worker failure. Only codes, error names and messages written by this
+// service are kept: low-level messages may contain addresses, and response bodies are never read.
+export function failureCause(error, signal) {
+  const chain = [];
+  for (let e = error, depth = 0; e && depth < 4; e = e.cause, depth++) {
+    const own = e instanceof ApiError || (e.constructor === Error && !e.cause && !e.code);
+    chain.push({
+      name: e.name,
+      ...(e.code ? { code: String(e.code) } : {}),
+      ...(own ? { message: String(e.message).slice(0, 200) } : {}),
+    });
+  }
+  return { chain, ...(signal.aborted ? { aborted: String(signal.reason?.message || signal.reason) } : {}) };
+}
 const deltaLength = (delta = {}) =>
   ['content', 'refusal', 'reasoning_content', 'reasoning'].reduce(
     (n, k) => n + (typeof delta[k] === 'string' ? delta[k].length : 0),
@@ -398,6 +415,7 @@ export class Scheduler {
   }
 
   async execute({ job, worker, attemptId, deadline }) {
+    const started = Date.now();
     const controller = new AbortController();
     const run = { controller, cancelled: false, exposed: false, received: false, characters: 0 };
     this.running.set(job.id, run);
@@ -468,12 +486,26 @@ export class Scheduler {
       // On a hosted API the outcome stays unknown for billing, but the slot is not held.
       uncertain = unknown && !providerFor(worker).hosted;
       if (!sent) retryable = false;
+      if (!run.cancelled)
+        this.log.warn(
+          {
+            worker: worker.id,
+            job: job.id,
+            attempt: attemptId,
+            elapsed_ms: Date.now() - started,
+            http_status: response?.status ?? null,
+            received: run.received,
+            cause: failureCause(error, controller.signal),
+          },
+          'Échec de génération sur un worker',
+        );
       if (sent && !run.cancelled && ![400, 422].includes(response?.status))
         this.db
           .prepare(
-            "UPDATE workers SET status = 'unavailable', failures = failures + 1, error = ? WHERE id = ?",
+            // A hosted API stays in use after an isolated failure; repeated failures exclude it.
+            "UPDATE workers SET status = CASE WHEN ? = 0 OR failures + 1 >= ? THEN 'unavailable' ELSE status END, failures = failures + 1, error = ? WHERE id = ?",
           )
-          .run(failure.code, worker.id);
+          .run(providerFor(worker).hosted ? 1 : 0, HOSTED_FAILURE_THRESHOLD, failure.code, worker.id);
     } finally {
       clearTimeout(timer);
       // Without streamed text, nothing bounds what the worker produced before stopping.
@@ -489,6 +521,8 @@ export class Scheduler {
       this.db
         .transaction(() => {
           this.service.quotas.record(job, attemptId, usage);
+          if (!failure && providerFor(worker).hosted)
+            this.db.prepare('UPDATE workers SET failures = 0 WHERE id = ? AND failures > 0').run(worker.id);
           this.db
             .prepare(
               'UPDATE attempts SET status = ?, finished_at = ?, hold_until = ?, error = ? WHERE id = ?',
