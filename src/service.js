@@ -41,6 +41,76 @@ export class Service {
     return job;
   }
 
+  // Declared model that serves a requested name: the redirection target, or the name itself.
+  routeFor(name) {
+    return this.db.prepare('SELECT target FROM model_routes WHERE source = ?').get(name)?.target ?? name;
+  }
+
+  // Moves queued jobs of redirected models to their target. Requests that the target cannot
+  // accept fail now instead of waiting for a worker that will never serve them.
+  applyRoutes() {
+    return this.db
+      .transaction(() => {
+        const outcome = { rerouted: 0, failed: 0 };
+        const jobs = this.db
+          .prepare(
+            "SELECT j.*, r.target FROM jobs j JOIN model_routes r ON r.source = j.model WHERE j.status = 'queued' ORDER BY j.seq",
+          )
+          .all();
+        for (const job of jobs) {
+          const model = this.db.prepare('SELECT * FROM models WHERE id = ?').get(job.target);
+          const request = parse(job.request);
+          const fitted = model && request && this.fitToModel(request, model, job.estimated_input);
+          if (!fitted || fitted.error) {
+            this.finish(
+              job.id,
+              'failed',
+              null,
+              fitted?.error ||
+                new ApiError(400, 'unknown_model', 'Modèle de redirection inconnu ou requête purgée.'),
+            );
+            outcome.failed++;
+            continue;
+          }
+          this.db
+            .prepare(
+              'UPDATE jobs SET model = ?, requested_model = COALESCE(requested_model, model), request = ?, estimated_output = ? WHERE id = ?',
+            )
+            .run(model.id, json(fitted.request), fitted.output, job.id);
+          outcome.rerouted++;
+          this.notify(job.id);
+        }
+        return outcome;
+      })
+      .immediate();
+  }
+
+  // Adapts a request written for another model: the output limit is lowered to what the target
+  // accepts, and requests it can never serve are refused.
+  fitToModel(request, model, input) {
+    const field = request.max_completion_tokens != null ? 'max_completion_tokens' : 'max_tokens';
+    const output = Math.min(request[field] ?? model.max_output_tokens, model.max_output_tokens);
+    const fitted = { ...request, model: model.id, [field]: output };
+    const images = (request.messages || []).some(
+      (m) => Array.isArray(m?.content) && m.content.some((part) => part?.type === 'image_url'),
+    );
+    if (images && !model.vision)
+      return {
+        error: new ApiError(400, 'vision_unsupported', 'Ce modèle ne prend pas en charge les images.'),
+      };
+    if (input + output > model.context_tokens)
+      return {
+        error: new ApiError(
+          400,
+          'context_length_exceeded',
+          'La taille estimée dépasse le contexte configuré.',
+        ),
+      };
+    const incompatible = this.requestCompatibilityError(fitted);
+    if (incompatible) return { error: incompatible };
+    return { request: fitted, output };
+  }
+
   requestCompatibilityError(request, workers = this.db.prepare('SELECT * FROM workers').all()) {
     const serving = workers.filter((worker) => parse(worker.models).includes(request.model));
     // No declared worker keeps the existing queue-until-available behavior.
@@ -53,10 +123,16 @@ export class Service {
     if (!body || typeof body !== 'object' || Array.isArray(body))
       throw new ApiError(400, 'invalid_request', 'Objet JSON requis.');
     if (typeof body.model !== 'string') throw new ApiError(400, 'invalid_model', 'Modèle requis.');
-    const model = this.db.prepare('SELECT * FROM models WHERE id = ?').get(body.model);
+    const model = this.db.prepare('SELECT * FROM models WHERE id = ?').get(this.routeFor(body.model));
     if (!model) throw new ApiError(400, 'unknown_model', 'Modèle inconnu.');
+    const routed = model.id !== body.model;
     const restrictions = parse(auth.key.restrictions, {});
-    if (restrictions.models?.length && !restrictions.models.includes(body.model))
+    // A key limited to a model keeps working when the administrator redirects that model.
+    if (
+      restrictions.models?.length &&
+      !restrictions.models.includes(body.model) &&
+      !restrictions.models.includes(model.id)
+    )
       throw new ApiError(403, 'model_forbidden', 'Modèle non autorisé.');
     const accessMode = mode === 'async' ? 'async' : body.stream === true ? 'stream' : 'sync';
     if (restrictions.modes?.length && !restrictions.modes.includes(accessMode))
@@ -112,13 +188,16 @@ export class Service {
     if (images && !model.vision)
       throw new ApiError(400, 'vision_unsupported', 'Ce modèle ne prend pas en charge les images.');
     chars += json(body.tools || []).length + json(body.response_format || {}).length;
-    const output = body.max_completion_tokens ?? body.max_tokens ?? model.max_output_tokens;
+    let output = body.max_completion_tokens ?? body.max_tokens ?? model.max_output_tokens;
     if (body.max_completion_tokens != null && body.max_tokens != null)
       throw new ApiError(
         400,
         'invalid_max_tokens',
         'Fournir un seul des deux champs max_tokens et max_completion_tokens.',
       );
+    // A client still configured for the former model may ask for more than the target allows.
+    if (routed && Number.isSafeInteger(output) && output > model.max_output_tokens)
+      output = model.max_output_tokens;
     if (!Number.isSafeInteger(output) || output <= 0 || output > model.max_output_tokens)
       throw new ApiError(400, 'invalid_max_tokens', 'Limite de sortie invalide.');
     const input =
@@ -137,9 +216,10 @@ export class Service {
         'callback_forbidden',
         'Destination de callback non autorisée pour cette application.',
       );
-    const request = { ...body, stream: accessMode === 'stream' };
+    const request = { ...body, model: model.id, stream: accessMode === 'stream' };
     delete request.callbackURL;
-    if (body.max_completion_tokens == null && body.max_tokens == null) request.max_tokens = output;
+    if (body.max_completion_tokens != null) request.max_completion_tokens = output;
+    else request.max_tokens = output;
     const incompatible = this.requestCompatibilityError(request);
     if (incompatible) throw incompatible;
     return { model, input, output, request };
@@ -199,8 +279,8 @@ export class Service {
         const wait = mode === 'async' ? this.config.asyncWaitMs : this.config.chatWaitMs;
         this.db
           .prepare(
-            `INSERT INTO jobs(id, app_id, key_id, user_id, mode, model, request, estimated_input, estimated_output,
-        callback_url, idempotency_key, request_hash, created_at, available_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO jobs(id, app_id, key_id, user_id, mode, model, requested_model, request, estimated_input, estimated_output,
+        callback_url, idempotency_key, request_hash, created_at, available_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             id,
@@ -208,7 +288,8 @@ export class Service {
             auth.key.id,
             userId,
             mode,
-            body.model,
+            validated.model.id,
+            validated.model.id === body.model ? null : body.model,
             json(validated.request),
             validated.input,
             validated.output,

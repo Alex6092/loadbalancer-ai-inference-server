@@ -154,10 +154,14 @@ export async function registerAdmin(app, service, scheduler, callbacks) {
           .prepare('SELECT * FROM models ORDER BY id')
           .all()
           .map((m) => ({ ...m, vision: Boolean(m.vision) })),
+        model_routes: db.prepare('SELECT * FROM model_routes ORDER BY source').all(),
+        queued_by_model: db
+          .prepare("SELECT model, COUNT(*) AS count FROM jobs WHERE status = 'queued' GROUP BY model")
+          .all(),
         workers: db.prepare('SELECT * FROM workers ORDER BY name').all().map(showWorker),
         jobs: db
           .prepare(
-            `SELECT j.id, j.app_id, j.key_id, j.user_id, u.external_id, j.mode, j.model, j.status, j.attempts,
+            `SELECT j.id, j.app_id, j.key_id, j.user_id, u.external_id, j.mode, j.model, j.requested_model, j.status, j.attempts,
         j.created_at, j.started_at, j.finished_at, a.worker_id FROM jobs j LEFT JOIN end_users u ON u.id = j.user_id
         LEFT JOIN attempts a ON a.id = j.active_attempt_id ORDER BY CASE WHEN j.status IN ('queued','running') THEN 0 ELSE 1 END, j.seq DESC LIMIT 200`,
           )
@@ -183,7 +187,7 @@ export async function registerAdmin(app, service, scheduler, callbacks) {
         const total = db.prepare(`SELECT COUNT(*) AS n FROM jobs j WHERE ${where}`).get(...values).n;
         const data = db
           .prepare(
-            `SELECT j.id, j.app_id, j.key_id, j.user_id, u.external_id, j.mode, j.model, j.status, j.attempts,
+            `SELECT j.id, j.app_id, j.key_id, j.user_id, u.external_id, j.mode, j.model, j.requested_model, j.status, j.attempts,
         j.created_at, j.started_at, j.finished_at, a.worker_id FROM jobs j LEFT JOIN end_users u ON u.id = j.user_id
         LEFT JOIN attempts a ON a.id = j.active_attempt_id WHERE ${where} ORDER BY j.seq DESC LIMIT ? OFFSET ?`,
           )
@@ -374,6 +378,34 @@ export async function registerAdmin(app, service, scheduler, callbacks) {
           'UPDATE models SET context_tokens = ?, max_output_tokens = ?, input_tokens_per_char = ?, image_tokens = ?, vision = ? WHERE id = ?',
         ).run(...modelValues(request.body || {}), request.params.id);
         audit(request, 'model.update', request.params.id);
+        return { ok: true };
+      });
+
+      // Redirects a model name to a declared model, for clients not yet updated after a replacement.
+      admin.put('/model-routes/:source', async (request) => {
+        const source = text(request.params.source, 'source');
+        const requested = text(request.body?.target, 'target');
+        if (!db.prepare('SELECT 1 FROM models WHERE id = ?').get(requested))
+          throw new ApiError(400, 'unknown_model', 'Le modèle de destination doit être déclaré.');
+        // Routes always point to a final model, so a request never follows more than one redirection.
+        const target = service.routeFor(requested);
+        if (target === source)
+          throw new ApiError(400, 'route_cycle', 'Cette redirection reviendrait au modèle d’origine.');
+        db.transaction(() => {
+          db.prepare(
+            'INSERT INTO model_routes(source, target, created_at) VALUES (?, ?, ?) ON CONFLICT(source) DO UPDATE SET target = excluded.target',
+          ).run(source, target, Date.now());
+          db.prepare('UPDATE model_routes SET target = ? WHERE target = ?').run(target, source);
+        }).immediate();
+        audit(request, 'model-route.set', `${source} -> ${target}`);
+        const outcome = service.applyRoutes();
+        scheduler.tick();
+        return { source, target, ...outcome };
+      });
+      admin.delete('/model-routes/:source', async (request) => {
+        const removed = db.prepare('DELETE FROM model_routes WHERE source = ?').run(request.params.source);
+        if (!removed.changes) throw new ApiError(404, 'not_found', 'Élément introuvable.');
+        audit(request, 'model-route.delete', request.params.source);
         return { ok: true };
       });
 

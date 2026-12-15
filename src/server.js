@@ -146,7 +146,9 @@ export async function createServer(overrides = {}) {
           .filter((m) => !allowed.length || allowed.includes(m.id));
         return {
           data: models.map((model) => {
-            const compatible = workers.filter((w) => parse(w.models).includes(model.id));
+            // A redirected model is reported with the capacity of the model that now serves it.
+            const served = service.routeFor(model.id);
+            const compatible = workers.filter((w) => parse(w.models).includes(served));
             const available = compatible.filter((w) => scheduler.usable(w));
             return {
               model: model.id,

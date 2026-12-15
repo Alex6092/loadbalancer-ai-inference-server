@@ -289,6 +289,8 @@ export class Scheduler {
           waitError('queue_timeout', 'Délai maximal d’attente dépassé.'),
         );
       }
+      // Also covers jobs put back in the queue after a failure on the former model.
+      this.service.applyRoutes();
       let dispatched = 0;
       while (dispatched < 100) {
         const assignment = this.claim();
