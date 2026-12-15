@@ -704,7 +704,7 @@ test('Migration : workers existants restent OpenAI avec leurs secrets et réglag
     .run(encrypt('keep-me', f.config.encryptionKey), id);
   const original = f.db.prepare('SELECT * FROM workers WHERE id=?').get(id);
   f.db.exec(
-    'ALTER TABLE workers DROP COLUMN anthropic_workspace_id; ALTER TABLE workers DROP COLUMN anthropic_version; ALTER TABLE workers DROP COLUMN provider; DELETE FROM migrations WHERE version=3;',
+    'DROP TABLE model_routes; ALTER TABLE jobs DROP COLUMN requested_model; ALTER TABLE workers DROP COLUMN anthropic_workspace_id; ALTER TABLE workers DROP COLUMN anthropic_version; ALTER TABLE workers DROP COLUMN provider; DELETE FROM migrations WHERE version>=3;',
   );
   await f.app.close();
   const db = openDatabase(f.config.database);
@@ -713,7 +713,7 @@ test('Migration : workers existants restent OpenAI avec leurs secrets et réglag
     assert.equal(restored.provider, 'openai');
     assert.equal(restored.secret, original.secret);
     assert.equal(restored.stops_on_disconnect, 1);
-    assert.equal(db.prepare('SELECT MAX(version) n FROM migrations').get().n, 3);
+    assert.equal(db.prepare('SELECT MAX(version) n FROM migrations').get().n, 4);
   } finally {
     db.close();
   }

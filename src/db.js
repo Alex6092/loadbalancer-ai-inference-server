@@ -83,6 +83,11 @@ const migrations = [
   `ALTER TABLE workers ADD COLUMN provider TEXT NOT NULL DEFAULT 'openai' CHECK(provider IN ('openai', 'anthropic'));
    ALTER TABLE workers ADD COLUMN anthropic_version TEXT NOT NULL DEFAULT '2023-06-01';
    ALTER TABLE workers ADD COLUMN anthropic_workspace_id TEXT;`,
+  // Redirections of a requested model name to another declared model; jobs keep the name asked for.
+  `CREATE TABLE model_routes (
+    source TEXT PRIMARY KEY, target TEXT NOT NULL REFERENCES models(id), created_at INTEGER NOT NULL
+  );
+  ALTER TABLE jobs ADD COLUMN requested_model TEXT;`,
 ];
 
 export function openDatabase(filename) {

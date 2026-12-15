@@ -127,7 +127,7 @@ function jobsTable(jobs) {
     jobs.map((j) => [
       `<span class="mono">${esc(j.id.slice(0, 8))}</span><small>${esc(appName(j.app_id))}</small>`,
       esc(j.external_id || 'Service'),
-      esc(j.model),
+      j.requested_model ? `${esc(j.model)}<small>demandé : ${esc(j.requested_model)}</small>` : esc(j.model),
       j.mode === 'chat' ? 'Chat' : 'Asynchrone',
       badge(j.status),
       esc(workerName(j.worker_id)),
@@ -193,21 +193,42 @@ function render() {
       heading(
         'Workers et modèles',
         'Modèles disponibles et capacité de chaque serveur.',
-        button('new-model', '', '+ Modèle') + button('new-worker', '', '+ Worker', 'primary'),
+        button('new-route', '', '+ Redirection') +
+          button('new-model', '', '+ Modèle') +
+          button('new-worker', '', '+ Worker', 'primary'),
       ) +
       `<div class="worker-grid">${snapshot.workers.map((w) => `<article class="worker"><h3>${esc(w.name)} ${badge(!w.enabled ? 'maintenance' : w.uncertain ? 'uncertain' : w.status)}</h3><p>${w.provider === 'anthropic' ? 'Anthropic Messages' : 'OpenAI Chat Completions'} · ${esc(w.url)}</p><p>${w.models.map(esc).join(' · ')}${w.stops_on_disconnect ? ' · arrêt fiable à la déconnexion' : ''}</p><div class="capacity">${Array.from({ length: w.concurrency }, (_, i) => `<span class="${i < w.occupied ? 'filled' : ''}"></span>`).join('')}</div><p>${w.occupied} / ${w.concurrency} places occupées${w.uncertain ? ` · ${w.uncertain} à vérifier` : ''}</p><div class="actions">${button('edit-worker', w.id, 'Modifier')}${button('probe-worker', w.id, 'Vérifier')}${w.uncertain ? button('release-worker', w.id, 'Confirmer l’arrêt', 'danger') : ''}</div></article>`).join('') || '<p class="empty">Aucun worker déclaré.</p>'}</div>` +
       card(
         'Catalogue des modèles',
         table(
-          ['Modèle', 'Entrée', 'Contexte', 'Sortie maximale', ''],
-          snapshot.models.map((m) => [
-            esc(m.id),
-            m.vision ? 'Texte et vision' : 'Texte',
-            fmt(m.context_tokens),
-            fmt(m.max_output_tokens),
-            button('edit-model', m.id, 'Modifier'),
-          ]),
+          ['Modèle', 'Entrée', 'Contexte', 'Sortie maximale', 'En attente', ''],
+          snapshot.models.map((m) => {
+            const route = snapshot.model_routes.find((r) => r.source === m.id);
+            return [
+              route ? `${esc(m.id)}<small>redirigé vers ${esc(route.target)}</small>` : esc(m.id),
+              m.vision ? 'Texte et vision' : 'Texte',
+              fmt(m.context_tokens),
+              fmt(m.max_output_tokens),
+              fmt(queued(m.id)),
+              `<div class="actions">${button('edit-model', m.id, 'Modifier')}${route ? '' : button('new-route', m.id, 'Rediriger')}</div>`,
+            ];
+          }),
         ),
+      ) +
+      card(
+        'Redirections de modèles',
+        '<p class="muted small-text">Les demandes adressées au modèle d’origine, y compris celles déjà en file d’attente, sont servies par le modèle de destination. Utile quand un modèle est remplacé avant la mise à jour des applications.</p>' +
+          table(
+            ['Modèle demandé', 'Servi par', 'En attente', 'Depuis', ''],
+            snapshot.model_routes.map((r) => [
+              esc(r.source),
+              esc(r.target),
+              fmt(queued(r.source)),
+              date(r.created_at),
+              `<div class="actions">${button('edit-route', r.source, 'Modifier')}${button('delete-route', r.source, 'Supprimer', 'danger')}</div>`,
+            ]),
+            'Aucune redirection : chaque modèle est servi sous son propre nom.',
+          ),
       ),
     applications: () =>
       heading(
@@ -394,7 +415,7 @@ function form(title, html, submit) {
       const r = await submit(el, new FormData(el));
       if (!r?.keepOpen) $('#modal').close();
       await refresh();
-      toast('Modification enregistrée.');
+      toast(r?.message || 'Modification enregistrée.');
     } catch (e) {
       if ($('#form-error')) $('#form-error').textContent = e.message;
       else toast(e.message, true);
@@ -495,6 +516,30 @@ function editModel(m) {
         image_tokens: Number(data.get('image')),
         vision: data.has('vision'),
       }),
+  );
+}
+const queued = (model) => snapshot.queued_by_model.find((q) => q.model === model)?.count || 0;
+function editRoute(source = '', target = '') {
+  const names = [
+    ...new Set([...snapshot.models.map((m) => m.id), ...snapshot.queued_by_model.map((q) => q.model)]),
+  ];
+  form(
+    source && target ? 'Modifier la redirection' : 'Rediriger un modèle',
+    (source && target
+      ? `<p>Modèle demandé : <strong>${esc(source)}</strong></p>`
+      : `<label>Modèle demandé<input name="source" list="route-sources" value="${esc(source)}" required><small class="muted">Nom utilisé par les applications, déclaré ou non.</small></label><datalist id="route-sources">${names.map((n) => `<option value="${esc(n)}">`).join('')}</datalist>`) +
+      `<label>Servi par<select name="target" required>${snapshot.models
+        .map((m) => `<option value="${esc(m.id)}" ${m.id === target ? 'selected' : ''}>${esc(m.id)}</option>`)
+        .join(
+          '',
+        )}</select></label><p class="muted small-text">Les demandes en attente basculent immédiatement. Une limite de sortie supérieure à celle du modèle de destination est ramenée à son maximum.</p>`,
+    async (el, data) => {
+      const name = source && target ? source : data.get('source').trim();
+      const r = await api(`/model-routes/${encodeURIComponent(name)}`, 'PUT', { target: data.get('target') });
+      return {
+        message: `Redirection enregistrée : ${r.rerouted} demande(s) en attente basculée(s)${r.failed ? `, ${r.failed} refusée(s) par le modèle de destination` : ''}.`,
+      };
+    },
   );
 }
 function editWorker(w) {
@@ -646,6 +691,15 @@ document.addEventListener('click', async (event) => {
     if (action === 'edit-key') return editKey(snapshot.keys.find((k) => k.id === id));
     if (action === 'new-model') return editModel();
     if (action === 'edit-model') return editModel(snapshot.models.find((m) => m.id === id));
+    if (action === 'new-route') return editRoute(id);
+    if (action === 'edit-route')
+      return editRoute(id, snapshot.model_routes.find((r) => r.source === id)?.target);
+    if (action === 'delete-route') {
+      if (!confirm(`Supprimer la redirection de ${id} ? Les nouvelles demandes reprendront ce nom.`)) return;
+      await api(`/model-routes/${encodeURIComponent(id)}`, 'DELETE');
+      await refresh();
+      return toast('Redirection supprimée.');
+    }
     if (action === 'new-worker') return editWorker();
     if (action === 'edit-worker') return editWorker(snapshot.workers.find((w) => w.id === id));
     if (action === 'add-window')
